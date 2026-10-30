@@ -33,6 +33,7 @@ export const availabilityRequests = sqliteTable("availability_requests", {
   lastName: text("last_name"),
   name: text("name").notNull(),
   email: text("email").notNull(),
+  phone: text("phone"),
   arrivalDate: text("arrival_date").notNull(),
   departureDate: text("departure_date").notNull(),
   guestCount: integer("guest_count").notNull(),
@@ -130,7 +131,7 @@ export const alloggiatiReceiptLinks = sqliteTable("alloggiati_receipt_links", {
 export const availabilityEvents = sqliteTable("availability_events", {
   id: text("id").primaryKey(),
   requestId: text("request_id").notNull().references(() => availabilityRequests.id, { onDelete: "cascade" }),
-  eventType: text("event_type", { enum: ["request_created", "related_request_created", "amount_updated", "email_sent", "payment_reported", "payment_confirmed", "balance_requested", "checkin_invited", "checkin_submitted", "checkin_updated", "alloggiati_tested", "alloggiati_sent", "alloggiati_send_failed", "alloggiati_send_resolved", "status_changed"] }).notNull(),
+  eventType: text("event_type", { enum: ["request_created", "request_updated", "related_request_created", "amount_updated", "email_sent", "payment_reported", "payment_confirmed", "balance_requested", "checkin_invited", "checkin_submitted", "checkin_updated", "alloggiati_tested", "alloggiati_sent", "alloggiati_send_failed", "alloggiati_send_resolved", "status_changed"] }).notNull(),
   fromStatus: text("from_status"),
   toStatus: text("to_status"),
   actorEmail: text("actor_email"),

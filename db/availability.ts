@@ -3,6 +3,7 @@ import { alloggiatiReceiptLinks, alloggiatiReceipts, availabilityEvents, availab
 import type { CheckinSubmissionRecord } from "../app/lib/checkin-submission";
 import {priceChangeNote} from "../app/lib/stay-price.mjs";
 import {requestDeletionBlockSql,type DeleteRequestResult} from "../app/lib/request-deletion.mjs";
+import {requestStayLockedSql,requestStayChanged,requestDetailsNote,type RequestDetailsInput} from "../app/lib/request-details.mjs";
 
 export type AvailabilityStatus = "quote_requested" | "quote_sent" | "accepted" | "checked_in" | "police_registered" | "archived";
 export type PaymentStatus = "unpaid" | "reported" | "partial" | "paid";
@@ -33,9 +34,9 @@ export async function createAvailabilityRequest(record:NewAvailabilityRecord){
   if(usesPostgres())return (await postgresRepository()).createAvailabilityRequest(record);
   if(record.sourceRequestId){
     const {getD1}=await import(".");const createdAt=record.createdAt??new Date().toISOString();
-    const result=await getD1().prepare(`INSERT INTO availability_requests (id,status,payment_status,archive_outcome,source_request_id,relation_reason,first_name,last_name,name,email,arrival_date,departure_date,guest_count,message,language,quote_amount_cents,privacy_accepted_at,created_at,updated_at)
-      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM availability_requests WHERE id=?)`)
-      .bind(record.id,record.status??"quote_requested",record.paymentStatus??"unpaid",record.archiveOutcome??null,record.sourceRequestId,record.relationReason??null,record.firstName??null,record.lastName??null,record.name,record.email,record.arrivalDate,record.departureDate,record.guestCount,record.message??"",record.language??"it",record.quoteAmountCents??null,record.privacyAcceptedAt,createdAt,record.updatedAt??createdAt,record.sourceRequestId).run();
+    const result=await getD1().prepare(`INSERT INTO availability_requests (id,status,payment_status,archive_outcome,source_request_id,relation_reason,first_name,last_name,name,email,phone,arrival_date,departure_date,guest_count,message,language,quote_amount_cents,privacy_accepted_at,created_at,updated_at)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM availability_requests WHERE id=?)`)
+      .bind(record.id,record.status??"quote_requested",record.paymentStatus??"unpaid",record.archiveOutcome??null,record.sourceRequestId,record.relationReason??null,record.firstName??null,record.lastName??null,record.name,record.email,record.phone??null,record.arrivalDate,record.departureDate,record.guestCount,record.message??"",record.language??"it",record.quoteAmountCents??null,record.privacyAcceptedAt,createdAt,record.updatedAt??createdAt,record.sourceRequestId).run();
     if(!result.meta.changes)throw new Error("La pratica di origine non esiste più.");
     return result;
   }
@@ -46,6 +47,42 @@ export async function listAvailabilityRequests(status?:AvailabilityStatus){
   if(usesPostgres())return (await postgresRepository()).listAvailabilityRequests(status);
   const {getDb}=await import(".");const db=getDb();
   return status?db.select().from(availabilityRequests).where(eq(availabilityRequests.status,status)).orderBy(desc(availabilityRequests.createdAt)):db.select().from(availabilityRequests).orderBy(desc(availabilityRequests.createdAt));
+}
+
+export async function updateAvailabilityDetails(input:RequestDetailsInput){
+  if(usesPostgres())return (await postgresRepository()).updateAvailabilityDetails(input);
+  const {getDb,getD1}=await import(".");const db=getDb();const d1=getD1();const {id,values}=input;
+  const [current]=await db.select().from(availabilityRequests).where(eq(availabilityRequests.id,id));
+  if(!current)return {error:"missing" as const};
+  if(current.updatedAt!==input.updatedAt)return {error:"changed" as const};
+  const changed=requestStayChanged(current,values);
+  const [practice]=await db.select().from(checkinPractices).where(eq(checkinPractices.requestId,id)).limit(1);
+  const guarded=await d1.prepare(`SELECT (${requestStayLockedSql}) AS stay_locked FROM availability_requests r WHERE r.id=?`).bind(id).first() as {stay_locked:number};
+  if(changed&&guarded.stay_locked)return {error:"registered" as const};
+  const overlap=changed&&["accepted","checked_in","police_registered"].includes(current.status);
+  const conflicts=overlap&&!input.force?await listAvailabilityRequests():[];
+  const overlapping=conflicts.filter(row=>row.id!==id&&["accepted","checked_in","police_registered"].includes(row.status)&&values.arrivalDate<row.departureDate&&values.departureDate>row.arrivalDate).map(row=>({id:row.id,name:row.name,arrivalDate:row.arrivalDate,departureDate:row.departureDate}));
+  if(overlapping.length)return {error:"conflicts" as const,conflicts:overlapping};
+  const invalidated=changed&&Boolean(practice);
+  const status=invalidated&&current.status!=="archived"?"accepted":current.status;
+  const archiveOutcome=status==="archived"?current.archiveOutcome:null;
+  const eventId=crypto.randomUUID();const updatedAt=new Date(Math.max(Date.now(),Date.parse(input.updatedAt)+1)).toISOString();
+  const note=requestDetailsNote(current,values)+(invalidated?" Check-in da ricontrollare.":"")+(input.force&&overlap?" Sovrapposizione confermata dall’operatore.":"");
+  const results=await d1.batch([
+    d1.prepare(`INSERT INTO availability_events (id,request_id,event_type,from_status,to_status,actor_email,note,created_at)
+      SELECT ?,r.id,'request_updated',r.status,?,?,?,? FROM availability_requests r WHERE r.id=? AND r.updated_at=?
+      AND (?=0 OR NOT (${requestStayLockedSql}))
+      AND (?=0 OR ?=1 OR NOT EXISTS (SELECT 1 FROM availability_requests other WHERE other.id<>r.id AND other.status IN ('accepted','checked_in','police_registered') AND ?<other.departure_date AND ?>other.arrival_date))`)
+      .bind(eventId,status,input.actorEmail,note,updatedAt,id,input.updatedAt,Number(changed),Number(overlap),Number(input.force),values.arrivalDate,values.departureDate),
+    d1.prepare(`UPDATE availability_requests SET first_name=?,last_name=?,name=?,email=?,phone=?,arrival_date=?,departure_date=?,guest_count=?,language=?,message=?,status=?,archive_outcome=?,updated_at=? WHERE id=? AND EXISTS (SELECT 1 FROM availability_events WHERE id=?)`)
+      .bind(values.firstName,values.lastName,`${values.firstName} ${values.lastName}`,values.email,values.phone||null,values.arrivalDate,values.departureDate,values.guestCount,values.language,values.message,status,archiveOutcome,updatedAt,id,eventId),
+    d1.prepare(`UPDATE checkin_practices SET state='draft',guest_count=?,version=version+1,validated_apartment_id='',last_error=NULL,updated_at=? WHERE request_id=? AND ?=1 AND EXISTS (SELECT 1 FROM availability_events WHERE id=?)`)
+      .bind(values.guestCount,updatedAt,id,Number(invalidated),eventId),
+  ]);
+  if(!results[0].meta.changes)return {error:"changed" as const};
+  const [request]=await db.select().from(availabilityRequests).where(eq(availabilityRequests.id,id));
+  const [event]=await db.select().from(availabilityEvents).where(eq(availabilityEvents.id,eventId));
+  return {request,event,checkinInvalidated:invalidated};
 }
 
 export async function updateAvailabilityStatus(id:string,status:AvailabilityStatus,archiveOutcome:ArchiveOutcome|null=null,actorEmail?:string,note?:string){

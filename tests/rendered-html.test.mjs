@@ -6,9 +6,68 @@ import {parseStayPrice,paymentStatusForTotal,priceChangeNote} from "../app/lib/s
 import {DatabaseSync} from "node:sqlite";
 import {buildRevenueStatistics,prepareRevenueStays,revenueYears} from "../app/lib/revenue-statistics.mjs";
 import {requestDeletionBlockSql,isRequestAttachment,removeRequestAttachments} from "../app/lib/request-deletion.mjs";
+import {normalizeRequestDetails,validRequestPhone,requestStayChanged,requestDetailsNote,requestStayLockedSql} from "../app/lib/request-details.mjs";
 
 const root = new URL("../", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
+
+const detailsValues=(overrides={})=>({firstName:"Anna",lastName:"Rossi",email:"anna@example.test",phone:"+39 333 1234567",arrivalDate:"2026-11-10",departureDate:"2026-11-12",guestCount:1,language:"it",message:"Inserimento diretto · Provenienza: Booking.com\n\nNota",...overrides});
+test("validates editable request details and optional international phones",()=>{
+  for(const phone of [undefined,null,"","+39 333 1234567","0033 (0)1 23 45 67 89","0187/123456"])assert.equal(validRequestPhone(phone),true);
+  for(const phone of [123456,"ciao","+39 abc 12345","++39123456","1","12345<script>","123456789012345678901"])assert.equal(validRequestPhone(phone),false);
+  const result=normalizeRequestDetails(detailsValues({firstName:" Anna ",email:" ANNA@EXAMPLE.TEST ",arrivalDate:"2025-01-01",departureDate:"2025-01-02"}));
+  assert.equal(result.values.firstName,"Anna");assert.equal(result.values.email,"anna@example.test");assert.equal(result.values.phone,"+39 333 1234567");
+  assert.ok(normalizeRequestDetails(detailsValues({email:"",phone:""})).values);
+  for(const change of [{lastName:""},{phone:12345},{email:"non-valida"},{arrivalDate:"2026-02-30"},{departureDate:"2026-11-09"},{guestCount:5},{language:"xx"},{message:"x".repeat(2001)}])assert.ok(normalizeRequestDetails(detailsValues(change)).error);
+  assert.equal(requestStayChanged(detailsValues(),detailsValues({phone:"0187 123456"})),false);
+  assert.equal(requestStayChanged(detailsValues(),detailsValues({guestCount:2})),true);
+  assert.match(requestDetailsNote(detailsValues({phone:null}),detailsValues()),/telefono/);
+});
+
+test("updates request details atomically, preserves payments and invalidates changed stays",async()=>{
+  const db=new DatabaseSync(":memory:");
+  try{
+    for(const file of (await readdir(new URL("drizzle/",root))).filter(name=>name.endsWith(".sql")).sort())db.exec(await source(`drizzle/${file}`));
+    db.exec("PRAGMA foreign_keys=ON");
+    db.exec(`INSERT INTO availability_requests (id,status,name,email,arrival_date,departure_date,guest_count,privacy_accepted_at,updated_at,quote_amount_cents,payment_status,message) VALUES ('edit','checked_in','Anna Rossi','old@example.test','2026-11-10','2026-11-12',1,'2026-10-01','v1',45000,'partial','Inserimento diretto · Provenienza: Booking.com');
+      INSERT INTO checkin_practices (request_id,state,guest_count,group_type,arrival_time,transport,privacy_accepted_at,source) VALUES ('edit','validated',1,'single','15:00','AUTO','2026-10-01','operator');
+      INSERT INTO checkin_guests (id,request_id,ordinal,alloggiati_type,first_name,last_name,birth_date,sex_code,citizenship_code,birth_country_code) VALUES ('guest','edit',0,'16','Anna','Rossi','1990-01-01','1','100000100','100000100');
+      INSERT INTO availability_events (id,request_id,event_type,amount_cents) VALUES ('paid','edit','payment_confirmed',10000);`);
+    const repository=await source("db/availability.ts");
+    const operation=repository.split("export async function updateAvailabilityDetails(")[1].split("export async function updateAvailabilityStatus")[0];
+    const statements=[...operation.matchAll(/d1\.prepare\(`([^`]+)`\)/g)].map(match=>match[1].replaceAll("${requestStayLockedSql}",requestStayLockedSql)).filter(sql=>/^(INSERT|UPDATE)/.test(sql));
+    assert.equal(statements.length,3);
+    let sequence=0;
+    const apply=(expected,values,{changed=false,invalidated=false,overlap=false,force=false,status="checked_in"}={})=>{
+      const id=`edit-${++sequence}`,stamp=`v${sequence+1}`;
+      db.exec("BEGIN");
+      try{
+        db.prepare(statements[0]).run(id,status,"operator@example.test","Test",stamp,"edit",expected,Number(changed),Number(overlap),Number(force),values.arrivalDate,values.departureDate);
+        db.prepare(statements[1]).run(values.firstName,values.lastName,`${values.firstName} ${values.lastName}`,values.email,values.phone||null,values.arrivalDate,values.departureDate,values.guestCount,values.language,values.message,status,null,stamp,"edit",id);
+        db.prepare(statements[2]).run(values.guestCount,stamp,"edit",Number(invalidated),id);
+        db.exec("COMMIT");return {stamp,saved:Boolean(db.prepare("SELECT id FROM availability_events WHERE id=?").get(id))};
+      }catch(error){db.exec("ROLLBACK");throw error;}
+    };
+    const contact=apply("v1",detailsValues());assert.equal(contact.saved,true);
+    assert.equal(db.prepare("SELECT phone FROM availability_requests WHERE id='edit'").get().phone,"+39 333 1234567");
+    assert.equal(db.prepare("SELECT state FROM checkin_practices").get().state,"validated");
+    assert.equal(apply("v1",detailsValues({phone:"12345"})).saved,false);
+    db.exec("UPDATE checkin_practices SET state='sent',sent_at='2026-10-01' WHERE request_id='edit'");
+    assert.equal(apply(contact.stamp,detailsValues({guestCount:2}),{changed:true,invalidated:true,status:"accepted"}).saved,false);
+    const sentContact=apply(contact.stamp,detailsValues({phone:"0187 123456"}));assert.equal(sentContact.saved,true);
+    db.exec("UPDATE checkin_practices SET state='validated',sent_at=NULL WHERE request_id='edit'");
+    db.exec("INSERT INTO availability_requests (id,status,name,email,arrival_date,departure_date,guest_count,privacy_accepted_at) VALUES ('other','accepted','Other','other@example.test','2026-11-11','2026-11-14',1,'2026-10-01')");
+    const newStay=detailsValues({departureDate:"2026-11-13",guestCount:2});
+    assert.equal(apply(sentContact.stamp,newStay,{changed:true,invalidated:true,overlap:true,status:"accepted"}).saved,false);
+    const forced=apply(sentContact.stamp,newStay,{changed:true,invalidated:true,overlap:true,force:true,status:"accepted"});assert.equal(forced.saved,true);
+    const practice=db.prepare("SELECT state,version,guest_count FROM checkin_practices").get();
+    assert.equal(practice.state,"draft");assert.equal(practice.version,2);assert.equal(practice.guest_count,2);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM checkin_guests").get().count,1);
+    const request=db.prepare("SELECT status,quote_amount_cents,payment_status,message FROM availability_requests WHERE id='edit'").get();
+    assert.equal(request.status,"accepted");assert.equal(request.quote_amount_cents,45000);assert.equal(request.payment_status,"partial");assert.match(request.message,/Booking\.com/);
+    assert.equal(db.prepare("SELECT amount_cents FROM availability_events WHERE id='paid'").get().amount_cents,10000);
+  }finally{db.close();}
+});
 
 test("physically deletes only the selected request and cascades its records using the actual schema",async()=>{
   const db=new DatabaseSync(":memory:");
@@ -38,7 +97,7 @@ test("physically deletes only the selected request and cascades its records usin
     assert.equal(remove.all("mistake","v1").length,0);
     add("parent");
     const createLinkedSql=repository.match(/getD1\(\)\.prepare\(`([^`]+)`\)/)[1];
-    const linkedValues=id=>[id,"quote_requested","unpaid",null,"parent","new_stay",null,null,"Test","test@example.test","2026-10-13","2026-10-14",1,"","it",null,"2026-10-01","2026-10-01","v1","parent"];
+    const linkedValues=id=>[id,"quote_requested","unpaid",null,"parent","new_stay",null,null,"Test","test@example.test",null,"2026-10-13","2026-10-14",1,"","it",null,"2026-10-01","2026-10-01","v1","parent"];
     assert.equal(db.prepare(createLinkedSql).run(...linkedValues("child")).changes,1);
     assert.equal(remove.all("parent","v1").length,0);
     assert.equal(remove.all("child","v1").length,1);
@@ -518,7 +577,7 @@ test("returns expired private sessions to the login page", async () => {
     source("app/api/gestione/ricevute/[id]/route.ts"),
     source("app/checkin.css"),
   ]);
-  assert.equal((dashboard.match(/authenticatedFetch\(/g)||[]).length,8);
+  assert.equal((dashboard.match(/authenticatedFetch\(/g)||[]).length,9);
   assert.match(authenticatedFetch,/response\.status !== 401/);
   assert.match(authenticatedFetch,/window\.location\.replace/);
   assert.match(authenticatedFetch,/sessione", "scaduta"/);

@@ -1,0 +1,1 @@
+ALTER TABLE `availability_requests` ADD `phone` text;

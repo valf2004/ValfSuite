@@ -1,7 +1,8 @@
 import { headers } from "next/headers";
-import { createAvailabilityRequest, deleteAvailabilityRequest, listAvailabilityEvents, listAvailabilityRequests, recordAvailabilityEvent, updateAvailabilityStatus, updateStayPrice, type AvailabilityStatus } from "../../../../db/availability";
+import { createAvailabilityRequest, deleteAvailabilityRequest, listAvailabilityEvents, listAvailabilityRequests, recordAvailabilityEvent, updateAvailabilityStatus, updateStayPrice, updateAvailabilityDetails, type AvailabilityStatus } from "../../../../db/availability";
 import { privateUserFromCookie } from "../../../lib/google-auth";
 import { todayAtProperty } from "../../../lib/property-date";
+import {normalizeRequestDetails,validRequestPhone,requestDetailsErrors} from "../../../lib/request-details.mjs";
 import {parseStayPrice} from "../../../lib/stay-price.mjs";
 import {removeRequestAttachments,requestDeletionMessages} from "../../../lib/request-deletion.mjs";
 import {deleteReceipt} from "../../../lib/receipt-storage";
@@ -46,7 +47,7 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   const user = await authorizedUser();
   if (!user) return Response.json({ message: "Accesso non autorizzato." }, { status: 401 });
-  const data = await request.json().catch(() => null) as { mode?:unknown; sourceId?:unknown; relationReason?:unknown; firstName?:unknown; lastName?:unknown; email?:unknown; arrivalDate?:unknown; departureDate?:unknown; guestCount?:unknown; language?:unknown; source?:unknown; note?:unknown; force?:unknown; amount?:unknown } | null;
+  const data = await request.json().catch(() => null) as { mode?:unknown; sourceId?:unknown; relationReason?:unknown; firstName?:unknown; lastName?:unknown; email?:unknown; phone?:unknown; arrivalDate?:unknown; departureDate?:unknown; guestCount?:unknown; language?:unknown; source?:unknown; note?:unknown; force?:unknown; amount?:unknown } | null;
   if(data?.mode==="direct"){
     const languages=["it","en","fr","es","de"] as const;
     const sources=["phone","booking","airbnb","walk_in","other"] as const;
@@ -54,6 +55,8 @@ export async function POST(request: Request) {
     const lastName=typeof data.lastName==="string"?data.lastName.trim().slice(0,100):"";
     const name=`${firstName} ${lastName}`.trim();
     const email=typeof data.email==="string"?data.email.trim().toLowerCase().slice(0,320):"";
+    const phone=typeof data.phone==="string"?data.phone.trim():"";
+    if(!validRequestPhone(data.phone))return Response.json({message:"Inserisci un numero di telefono valido oppure lascia il campo vuoto."},{status:400});
     const guestCount=Number(data.guestCount);
     const hasAmount=data.amount!==undefined&&data.amount!=="";
     const quoteAmountCents=hasAmount?parseStayPrice(data.amount):null;
@@ -71,7 +74,7 @@ export async function POST(request: Request) {
     const id=crypto.randomUUID();
     const overlapNote=conflicts.length?`Sovrapposizione confermata manualmente con: ${conflicts.map(item=>`${item.name} (${item.arrivalDate}–${item.departureDate})`).join(", ")}.`:"";
     const message=[`Inserimento diretto · Provenienza: ${sourceLabels[source]}`,note,overlapNote].filter(Boolean).join("\n\n");
-    await createAvailabilityRequest({id,status:"accepted",paymentStatus:"unpaid",sourceRequestId:null,relationReason:"new_stay",firstName,lastName,name,email,arrivalDate:data.arrivalDate,departureDate:data.departureDate,guestCount,message,language:data.language as typeof languages[number],quoteAmountCents,privacyAcceptedAt:now,createdAt:now,updatedAt:now});
+    await createAvailabilityRequest({id,status:"accepted",paymentStatus:"unpaid",sourceRequestId:null,relationReason:"new_stay",firstName,lastName,name,email,phone:phone||null,arrivalDate:data.arrivalDate,departureDate:data.departureDate,guestCount,message,language:data.language as typeof languages[number],quoteAmountCents,privacyAcceptedAt:now,createdAt:now,updatedAt:now});
     const event=await recordAvailabilityEvent({requestId:id,eventType:"request_created",toStatus:"accepted",actorEmail:user.email,note:[`Soggiorno diretto inserito dall’operatore · Provenienza: ${sourceLabels[source]} · ${data.arrivalDate}–${data.departureDate}`,note,overlapNote].filter(Boolean).join("\n\n"),amountCents:quoteAmountCents,createdAt:now});
     const created=(await listAvailabilityRequests()).find(item=>item.id===id);
     if(!created)return Response.json({message:"Creazione non completata."},{status:500});
@@ -87,7 +90,7 @@ export async function POST(request: Request) {
   const id = crypto.randomUUID();
   const relationReason = data.relationReason as typeof reasons[number];
   const note = typeof data.note === "string" ? data.note.trim().slice(0, 2000) : "";
-  await createAvailabilityRequest({ id, status:"quote_requested", paymentStatus:"unpaid", sourceRequestId:source.id, relationReason, firstName:source.firstName, lastName:source.lastName, name:source.name, email:source.email, arrivalDate:data.arrivalDate, departureDate:data.departureDate, guestCount, message:note, language:source.language, privacyAcceptedAt:source.privacyAcceptedAt, createdAt:now, updatedAt:now });
+  await createAvailabilityRequest({ id, status:"quote_requested", paymentStatus:"unpaid", sourceRequestId:source.id, relationReason, firstName:source.firstName, lastName:source.lastName, name:source.name, email:source.email, phone:source.phone, arrivalDate:data.arrivalDate, departureDate:data.departureDate, guestCount, message:note, language:source.language, privacyAcceptedAt:source.privacyAcceptedAt, createdAt:now, updatedAt:now });
   const relationLabel = relationReason === "stay_change" ? "Variazione soggiorno" : "Nuovo soggiorno";
   const createdEvent = await recordAvailabilityEvent({ requestId:id, eventType:"request_created", toStatus:"quote_requested", actorEmail:user.email, note:relationLabel+" collegato alla pratica precedente · "+data.arrivalDate+"–"+data.departureDate+(note?"\n\n"+note:""), createdAt:now });
   const sourceEvent = await recordAvailabilityEvent({ requestId:source.id, eventType:"related_request_created", fromStatus:source.status, toStatus:source.status, actorEmail:user.email, note:relationLabel+" creato per il periodo "+data.arrivalDate+"–"+data.departureDate+". La pratica originale resta invariata.", createdAt:now });
@@ -99,7 +102,17 @@ export async function POST(request: Request) {
 export async function PATCH(request: Request) {
   const user = await authorizedUser();
   if (!user) return Response.json({ message: "Accesso non autorizzato." }, { status: 401 });
-  const data = await request.json().catch(() => null) as { id?: unknown; status?: unknown; archiveOutcome?: unknown; note?: unknown; force?:unknown; action?:unknown; amount?:unknown; previousAmountCents?:unknown } | null;
+  const data = await request.json().catch(() => null) as { id?: unknown; status?: unknown; archiveOutcome?: unknown; note?: unknown; force?:unknown; action?:unknown; amount?:unknown; previousAmountCents?:unknown; updatedAt?:unknown; values?:unknown } | null;
+  if(data?.action==="details"){
+    if(typeof data.id!=="string"||typeof data.updatedAt!=="string"||!Number.isFinite(Date.parse(data.updatedAt)))return Response.json({message:"Richiesta non valida."},{status:400});
+    const normalized=normalizeRequestDetails(data.values);
+    if(!normalized.values)return Response.json({message:normalized.error},{status:400});
+    try{
+      const result=await updateAvailabilityDetails({id:data.id,updatedAt:data.updatedAt,values:normalized.values,actorEmail:user.email,force:data.force===true});
+      if(result.error){if(result.error==="missing")return Response.json({message:"Richiesta non trovata."},{status:404});return Response.json({message:requestDetailsErrors[result.error],conflicts:"conflicts" in result?result.conflicts:undefined},{status:409});}
+      return Response.json(result);
+    }catch(error){console.error("request_details_update_failed",error instanceof Error?error.message:"unknown");return Response.json({message:"Aggiornamento non riuscito. Riprova."},{status:500});}
+  }
   if(data?.action==="amount"){
     const amountCents=parseStayPrice(data.amount);
     if(typeof data.id!=="string"||amountCents==null||(data.previousAmountCents!==null&&(!Number.isInteger(data.previousAmountCents)||Number(data.previousAmountCents)<0||Number(data.previousAmountCents)>2147483647)))return Response.json({message:"Inserisci un prezzo totale valido, ad esempio 450,00."},{status:400});

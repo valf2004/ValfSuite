@@ -3,6 +3,7 @@ import { alloggiatiReceiptLinks, alloggiatiReceipts, availabilityEvents, availab
 import type { CheckinSubmissionRecord } from "../app/lib/checkin-submission";
 import {paymentStatusForTotal,priceChangeNote} from "../app/lib/stay-price.mjs";
 import {requestDeletionBlockSql,type DeleteRequestResult} from "../app/lib/request-deletion.mjs";
+import {requestStayLockedSql,requestStayChanged,requestDetailsNote,type RequestDetailsInput} from "../app/lib/request-details.mjs";
 
 export type AvailabilityStatus = "quote_requested" | "quote_sent" | "accepted" | "checked_in" | "police_registered" | "archived";
 export type PaymentStatus = "unpaid" | "reported" | "partial" | "paid";
@@ -47,8 +48,8 @@ export async function createAvailabilityRequest(record: NewAvailabilityRecord) {
   await sql.begin(async transaction=>{
   if(record.sourceRequestId){const parent=await transaction`SELECT id FROM availability_requests WHERE id=${record.sourceRequestId} FOR KEY SHARE`;if(!parent.length)throw new Error("La pratica di origine non esiste più.");}
   await transaction`INSERT INTO availability_requests
-    (id,status,archive_outcome,source_request_id,relation_reason,first_name,last_name,name,email,arrival_date,departure_date,guest_count,message,language,quote_amount_cents,privacy_accepted_at,created_at,updated_at)
-    VALUES (${record.id},${record.status ?? "quote_requested"},${record.archiveOutcome ?? null},${record.sourceRequestId ?? null},${record.relationReason ?? null},${record.firstName ?? null},${record.lastName ?? null},${record.name},${record.email},${record.arrivalDate},${record.departureDate},${record.guestCount},${record.message ?? ""},${record.language ?? "it"},${record.quoteAmountCents ?? null},${record.privacyAcceptedAt},${createdAt},${updatedAt})`;
+    (id,status,archive_outcome,source_request_id,relation_reason,first_name,last_name,name,email,phone,arrival_date,departure_date,guest_count,message,language,quote_amount_cents,privacy_accepted_at,created_at,updated_at)
+    VALUES (${record.id},${record.status ?? "quote_requested"},${record.archiveOutcome ?? null},${record.sourceRequestId ?? null},${record.relationReason ?? null},${record.firstName ?? null},${record.lastName ?? null},${record.name},${record.email},${record.phone??null},${record.arrivalDate},${record.departureDate},${record.guestCount},${record.message ?? ""},${record.language ?? "it"},${record.quoteAmountCents ?? null},${record.privacyAcceptedAt},${createdAt},${updatedAt})`;
   });
 }
 
@@ -56,6 +57,35 @@ export async function listAvailabilityRequests(status?: AvailabilityStatus) {
   await ready();
   const rows = status ? await sql`SELECT * FROM availability_requests WHERE status=${status} ORDER BY created_at DESC` : await sql`SELECT * FROM availability_requests ORDER BY created_at DESC`;
   return rows.map(mapRow);
+}
+
+export async function updateAvailabilityDetails(input:RequestDetailsInput){
+  await ready();const {id,values}=input;
+  return sql.begin(async transaction=>{
+    const practices=await transaction`SELECT * FROM checkin_practices WHERE request_id=${id} FOR UPDATE`;
+    const [row]=await transaction`SELECT * FROM availability_requests WHERE id=${id} FOR UPDATE`;
+    if(!row)return {error:"missing" as const};
+    const current=mapRow(row);
+    if(current.updatedAt!==input.updatedAt)return {error:"changed" as const};
+    const changed=requestStayChanged(current,values);
+    const [guard]=await transaction.unsafe(`SELECT (${requestStayLockedSql}) AS stay_locked FROM availability_requests r WHERE r.id=$1`,[id]);
+    if(changed&&guard.stay_locked)return {error:"registered" as const};
+    const overlap=changed&&["accepted","checked_in","police_registered"].includes(current.status);
+    if(overlap){
+      // Serialize changes of confirmed periods so simultaneous edits cannot claim the same dates unnoticed.
+      await transaction`SELECT pg_advisory_xact_lock(86204631)`;
+      const conflicts=await transaction`SELECT id,name,arrival_date,departure_date FROM availability_requests WHERE id<>${id} AND status IN ('accepted','checked_in','police_registered') AND ${values.arrivalDate}<departure_date AND ${values.departureDate}>arrival_date`;
+      if(conflicts.length&&!input.force)return {error:"conflicts" as const,conflicts:conflicts.map(item=>({id:String(item.id),name:String(item.name),arrivalDate:dateValue(item.arrival_date),departureDate:dateValue(item.departure_date)}))};
+    }
+    const invalidated=changed&&practices.length>0;
+    const status=invalidated&&current.status!=="archived"?"accepted":current.status;
+    const updatedAt=new Date(Math.max(Date.now(),Date.parse(input.updatedAt)+1)).toISOString();const eventId=crypto.randomUUID();
+    const note=requestDetailsNote(current,values)+(invalidated?" Check-in da ricontrollare.":"")+(input.force&&overlap?" Sovrapposizione confermata dall’operatore.":"");
+    const [updated]=await transaction`UPDATE availability_requests SET first_name=${values.firstName},last_name=${values.lastName},name=${`${values.firstName} ${values.lastName}`},email=${values.email},phone=${values.phone||null},arrival_date=${values.arrivalDate},departure_date=${values.departureDate},guest_count=${values.guestCount},language=${values.language},message=${values.message},status=${status},archive_outcome=${status==="archived"?current.archiveOutcome:null},updated_at=${updatedAt} WHERE id=${id} RETURNING *`;
+    if(invalidated)await transaction`UPDATE checkin_practices SET state='draft',guest_count=${values.guestCount},version=version+1,validated_apartment_id='',last_error=NULL,updated_at=${updatedAt} WHERE request_id=${id}`;
+    const [event]=await transaction`INSERT INTO availability_events (id,request_id,event_type,from_status,to_status,actor_email,note,created_at) VALUES (${eventId},${id},'request_updated',${current.status},${status},${input.actorEmail},${note},${updatedAt}) RETURNING *`;
+    return {request:mapRow(updated),event:mapEventRow(event),checkinInvalidated:invalidated};
+  });
 }
 
 export async function updateAvailabilityStatus(id: string, status: AvailabilityStatus, archiveOutcome: ArchiveOutcome | null = null, actorEmail?: string, note?: string) {
@@ -252,6 +282,7 @@ async function initializePostgres(client: Sql) {
   await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS relation_reason text`;
   await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS first_name text`;
   await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS last_name text`;
+  await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS phone text`;
   await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS quote_amount_cents integer`;
   await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS quote_requested_payment_cents integer`;
   await client`ALTER TABLE availability_requests ADD COLUMN IF NOT EXISTS quote_deposit_percent integer`;
@@ -310,7 +341,7 @@ async function initializePostgres(client: Sql) {
 
 function mapRow(row: Record<string, unknown>): AvailabilityRecord {
   const iso=(value:unknown)=>value instanceof Date?value.toISOString():String(value);
-  return {id:String(row.id),status:String(row.status) as AvailabilityStatus,paymentStatus:String(row.payment_status||"unpaid") as PaymentStatus,archiveOutcome:row.archive_outcome?String(row.archive_outcome) as ArchiveOutcome:null,sourceRequestId:row.source_request_id==null?null:String(row.source_request_id),relationReason:row.relation_reason==null?null:String(row.relation_reason) as "new_stay"|"stay_change",firstName:row.first_name==null?null:String(row.first_name),lastName:row.last_name==null?null:String(row.last_name),name:String(row.name),email:String(row.email),arrivalDate:dateValue(row.arrival_date),departureDate:dateValue(row.departure_date),guestCount:Number(row.guest_count),message:String(row.message??""),language:String(row.language),quoteAmountCents:row.quote_amount_cents==null?null:Number(row.quote_amount_cents),quoteRequestedPaymentCents:row.quote_requested_payment_cents==null?null:Number(row.quote_requested_payment_cents),quoteDepositPercent:row.quote_deposit_percent==null?null:Number(row.quote_deposit_percent),quoteBalancePercent:row.quote_balance_percent==null?null:Number(row.quote_balance_percent),quoteSubject:row.quote_subject==null?null:String(row.quote_subject),quoteBody:row.quote_body==null?null:String(row.quote_body),quoteSentAt:row.quote_sent_at==null?null:iso(row.quote_sent_at),privacyAcceptedAt:iso(row.privacy_accepted_at),createdAt:iso(row.created_at),updatedAt:iso(row.updated_at)};
+  return {id:String(row.id),status:String(row.status) as AvailabilityStatus,paymentStatus:String(row.payment_status||"unpaid") as PaymentStatus,archiveOutcome:row.archive_outcome?String(row.archive_outcome) as ArchiveOutcome:null,sourceRequestId:row.source_request_id==null?null:String(row.source_request_id),relationReason:row.relation_reason==null?null:String(row.relation_reason) as "new_stay"|"stay_change",firstName:row.first_name==null?null:String(row.first_name),lastName:row.last_name==null?null:String(row.last_name),name:String(row.name),email:String(row.email),phone:row.phone==null?null:String(row.phone),arrivalDate:dateValue(row.arrival_date),departureDate:dateValue(row.departure_date),guestCount:Number(row.guest_count),message:String(row.message??""),language:String(row.language),quoteAmountCents:row.quote_amount_cents==null?null:Number(row.quote_amount_cents),quoteRequestedPaymentCents:row.quote_requested_payment_cents==null?null:Number(row.quote_requested_payment_cents),quoteDepositPercent:row.quote_deposit_percent==null?null:Number(row.quote_deposit_percent),quoteBalancePercent:row.quote_balance_percent==null?null:Number(row.quote_balance_percent),quoteSubject:row.quote_subject==null?null:String(row.quote_subject),quoteBody:row.quote_body==null?null:String(row.quote_body),quoteSentAt:row.quote_sent_at==null?null:iso(row.quote_sent_at),privacyAcceptedAt:iso(row.privacy_accepted_at),createdAt:iso(row.created_at),updatedAt:iso(row.updated_at)};
 }
 
 async function insertEvent(event:NewAvailabilityEvent){await sql`INSERT INTO availability_events (id,request_id,event_type,from_status,to_status,actor_email,note,subject,body,amount_cents,attachment_id,attachment_name,created_at) VALUES (${event.id??crypto.randomUUID()},${event.requestId},${event.eventType},${event.fromStatus??null},${event.toStatus??null},${event.actorEmail??null},${event.note??null},${event.subject??null},${event.body??null},${event.amountCents??null},${event.attachmentId??null},${event.attachmentName??null},${event.createdAt})`;}

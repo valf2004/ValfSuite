@@ -224,6 +224,16 @@
 .request-delete-dialog form .request-delete-error { padding:12px 14px; color:#92372b; background:#fff0ed; }
 .request-delete-dialog .status-modal-actions { flex-wrap:wrap; }
 .request-delete-dialog button:disabled { opacity:.55; cursor:wait; }
+.request-edit-dialog { border:0; margin:auto; color:var(--brown); }
+.request-edit-dialog::backdrop { background:rgba(34,29,25,.58); }
+.request-edit-dialog h3 { margin-bottom:20px; }
+.request-edit-dialog .quote-grid label { font-size:12px; text-transform:none; letter-spacing:0; }
+.request-edit-dialog .request-edit-help { margin:16px 0 0; color:#76685d; font-size:13px; line-height:1.5; }
+.request-edit-dialog .request-edit-error { padding:12px 14px; color:#92372b; background:#fff0ed; font-size:14px; }
+.request-edit-dialog .status-modal-actions { flex-wrap:wrap; }
+.request-contact-summary { display:flex; flex-wrap:wrap; gap:6px 16px; margin-top:6px; font-size:13px; }
+.request-contact-summary a { text-decoration:none; }
+.request-contact-summary a:hover { text-decoration:underline; }
 .request-actions .balance-action { border-color:#a35c17; background:#a35c17; }
 .request-actions .checkin-invite-action { border-color:#276555; color:#276555; background:#eef7f4; }
 .request-actions .operator-checkin-action { border-color:#276555; background:#276555; color:white; }

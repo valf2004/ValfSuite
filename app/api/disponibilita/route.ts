@@ -1,3 +1,4 @@
+import {validRequestPhone} from "../../lib/request-details.mjs";
 import { createAvailabilityRequest, recordAvailabilityEvent } from "../../../db/availability";
 import { sendAvailabilityConfirmation, sendAvailabilityNotification } from "../../lib/availability-email";
 
@@ -22,6 +23,8 @@ export async function POST(request: Request) {
     const lastName = clean(data.cognome, 100);
     const name = `${firstName} ${lastName}`.trim();
     const email = clean(data.email, 254).toLowerCase();
+    const phone = typeof data.telefono==="string"?data.telefono.trim():"";
+    if(!validRequestPhone(data.telefono))return reply("Inserisci un numero di telefono valido oppure lascia il campo vuoto.",400);
     const arrivalDate = clean(data.arrivo, 10);
     const departureDate = clean(data.partenza, 10);
     const guestCount = Number(data.ospiti);
@@ -36,7 +39,7 @@ export async function POST(request: Request) {
 
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
-    await createAvailabilityRequest({ id, firstName, lastName, name, email, arrivalDate, departureDate, guestCount, message, language, privacyAcceptedAt: now, createdAt: now, updatedAt: now });
+    await createAvailabilityRequest({ id, firstName, lastName, name, email, phone:phone||null, arrivalDate, departureDate, guestCount, message, language, privacyAcceptedAt: now, createdAt: now, updatedAt: now });
     await recordAvailabilityEvent({ requestId:id, eventType:"request_created", toStatus:"quote_requested", note:message || "Richiesta di disponibilità ricevuta", createdAt:now });
     const emailData = { id, name, email, arrivalDate, departureDate, guestCount, message, language };
     const deliveries = await Promise.allSettled([sendAvailabilityNotification(emailData), sendAvailabilityConfirmation(emailData)]);
