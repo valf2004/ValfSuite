@@ -16,6 +16,7 @@ export function buildAlloggiatiRecords(arrivalDate:string,departureDate:string,d
     if(bornInItaly&&!birthPlace)throw new Error(`Indica il comune di nascita di ${value("name")} ${value("surname")}.`);
     const province=bornInItaly?provinceFor(byKey.get(birthPlace)):"";if(bornInItaly&&!province)throw new Error(`La provincia del comune di nascita di ${value("name")} ${value("surname")} non è disponibile: aggiorna le tabelle Alloggiati.`);
     const documentType=ordinal===0?value("documentType"):"";const documentNumber=ordinal===0?value("documentNumber"):"";const issuePlace=ordinal===0?value("issuePlace"):"";
+    const savedDocumentType=value("documentType"),savedDocumentNumber=value("documentNumber"),savedIssuePlace=value("issuePlace");
     const fields=[
       fixed(type,2,"Tipo alloggiato"),fixed(arrival,10,"Data arrivo"),fixed(String(stayDays).padStart(2,"0"),2,"Permanenza"),
       fixed(value("surname"),50,"Cognome"),fixed(value("name"),30,"Nome"),fixed(value("sex"),1,"Sesso"),fixed(formatDate(value("birth")),10,"Data di nascita"),
@@ -29,9 +30,9 @@ export function buildAlloggiatiRecords(arrivalDate:string,departureDate:string,d
       {label:"Cognome",value:value("surname")||"—"},{label:"Nome",value:value("name")||"—"},{label:"Sesso",value:value("sex")==="1"?"Maschile":value("sex")==="2"?"Femminile":value("sex")||"—"},
       {label:"Data di nascita",value:value("birth")?formatDate(value("birth")):"—"},{label:"Luogo di nascita",value:readablePlace(birthPlace)},{label:"Stato di nascita",value:readablePlace(birthCountry)},
       {label:"Cittadinanza",value:readablePlace(value("citizenship"))},{label:"Stato di residenza",value:readablePlace(value("residenceCountry"))},{label:"Comune di residenza",value:readablePlace(value("residencePlace"))},
-      {label:"Tipo documento",value:ordinal===0?(documentTypes.get(documentType)||documentType||"—"):"Non richiesto"},{label:"Numero documento",value:ordinal===0?(documentNumber||"—"):"Non richiesto"},{label:"Luogo di rilascio",value:ordinal===0?readablePlace(issuePlace):"Non richiesto"},
+      {label:"Tipo documento",value:documentTypes.get(savedDocumentType)||savedDocumentType||"—"},{label:"Numero documento",value:savedDocumentNumber||"—"},{label:"Luogo di rilascio",value:readablePlace(savedIssuePlace)},
     ];
-    return {ordinal,guestType:type,name:`${value("surname")} ${value("name")}`.trim(),birth:value("birth"),document:ordinal===0?`${documentType} ${documentNumber}`.trim():"—",record,details};
+    return {ordinal,guestType:type,name:`${value("surname")} ${value("name")}`.trim(),birth:value("birth"),document:[savedDocumentType,savedDocumentNumber].filter(Boolean).join(" ")||"—",record,details};
   });
   return {records:rows.map(row=>row.record),rows,stayDays};
 }

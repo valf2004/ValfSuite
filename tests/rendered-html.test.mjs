@@ -1,15 +1,73 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
+import {stripTypeScriptTypes} from "node:module";
 import {buildRoss1000Xml,validateRoss1000Xml} from "../app/lib/ross1000-xml.mjs";
 import {parseStayPrice,paymentStatusForTotal,priceChangeNote} from "../app/lib/stay-price.mjs";
 import {DatabaseSync} from "node:sqlite";
 import {buildRevenueStatistics,prepareRevenueStays,revenueYears} from "../app/lib/revenue-statistics.mjs";
 import {requestDeletionBlockSql,isRequestAttachment,removeRequestAttachments} from "../app/lib/request-deletion.mjs";
 import {normalizeRequestDetails,validRequestPhone,requestStayChanged,requestDetailsNote,requestStayLockedSql} from "../app/lib/request-details.mjs";
+import {canExportRoss1000,ross1000DownloadName} from "../app/lib/ross1000-export.mjs";
 
 const root = new URL("../", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
+
+const typedModule=async path=>import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(await source(path))).toString("base64")}`);
+const guestFixture={guestCount:2,groupType:"family",language:"it",state:"ready",version:1,values:{"arrival-date":"2026-12-10","departure-date":"2026-12-12","arrival-time":"15:00",tourismType:"BALNEARE",transport:"AUTO","lead-name":"Mario","lead-surname":"Rossi","lead-sex":"1","lead-birth":"1980-04-03","lead-citizenship":"100000100","lead-birthCountry":"100000100","lead-birthPlace":"403015146","lead-residenceCountry":"100000100","lead-residencePlace":"403015146","lead-documentType":"IDENT","lead-documentNumber":"LEAD-00001","lead-issuePlace":"403015146","guest-1-name":"Anna","guest-1-surname":"Rossi","guest-1-sex":"2","guest-1-birth":"1982-05-06","guest-1-citizenship":"100000100","guest-1-birthCountry":"100000100","guest-1-birthPlace":"403015146","guest-1-residenceCountry":"100000100","guest-1-residencePlace":"403015146","guest-1-documentType":"IDENT","guest-1-documentNumber":"SECOND-00001","guest-1-issuePlace":"403015146"}};
+const checkinLookups=[{tableName:"Luoghi",itemKey:"100000100",itemValue:"ITALIA",metadata:{province:"EE"}},{tableName:"Luoghi",itemKey:"403015146",itemValue:"MILANO",metadata:{province:"MI"}},{tableName:"Tipi_Documento",itemKey:"IDENT",itemValue:"Carta di identità",metadata:{}}];
+
+test("keeps optional document details of secondary guests through submission and saved draft",async()=>{
+  const {prepareCheckinSubmission,validateCheckinLookupCodes}=await typedModule("app/lib/checkin-submission.ts");
+  const booking={guestCount:2,arrivalDate:"2026-12-10",departureDate:"2026-12-12"};
+  const data={...guestFixture,privacyAccepted:true};
+  const result=prepareCheckinSubmission(data,booking);
+  assert.ok(result.saved);assert.equal(result.saved.guests[1].documentTypeCode,"IDENT");assert.equal(result.saved.guests[1].documentNumber,"SECOND-00001");assert.equal(result.saved.guests[1].issuePlaceCode,"403015146");
+  assert.equal(validateCheckinLookupCodes(result.saved,checkinLookups),"");
+  const invalidType={...result.saved,guests:result.saved.guests.map(guest=>guest.ordinal===1?{...guest,documentTypeCode:"BAD"}:guest)};
+  assert.match(validateCheckinLookupCodes(invalidType,checkinLookups),/Ospite 2.*tipo di documento/);
+  const invalidPlace={...result.saved,guests:result.saved.guests.map(guest=>guest.ordinal===1?{...guest,issuePlaceCode:"BAD"}:guest)};
+  assert.match(validateCheckinLookupCodes(invalidPlace,checkinLookups),/Ospite 2.*luogo di rilascio/);
+  const values={...guestFixture.values};delete values["guest-1-documentType"];delete values["guest-1-documentNumber"];delete values["guest-1-issuePlace"];
+  const without=prepareCheckinSubmission({...data,values},booking);assert.ok(without.saved);assert.equal(without.saved.guests[1].documentNumber,null);assert.equal(validateCheckinLookupCodes(without.saved,checkinLookups),"");
+  const numberOnly=prepareCheckinSubmission({...data,values:{...values,"guest-1-documentNumber":"SECOND-ONLY"}},booking);assert.equal(numberOnly.saved.guests[1].documentNumber,"SECOND-ONLY");assert.equal(validateCheckinLookupCodes(numberOnly.saved,checkinLookups),"");
+  const repository=await source("db/availability.ts");const draftSource=repository.match(/function checkinDraft\([\s\S]*?\n}/)[0];
+  const restore=new Function(stripTypeScriptTypes(draftSource)+";return checkinDraft;")();
+  const draft=restore({...guestFixture,validatedApartmentId:"",sendAttemptedAt:null,sentAt:null,lastError:null},result.saved.guests);
+  assert.equal(draft.values["guest-1-documentNumber"],"SECOND-00001");assert.equal(draft.values["guest-1-documentType"],"IDENT");assert.equal(draft.values["guest-1-issuePlace"],"403015146");
+});
+
+test("shows saved secondary documents without changing Alloggiati companion record fields",async()=>{
+  const {buildAlloggiatiRecords}=await typedModule("app/lib/alloggiati-record.ts");
+  const withDocuments=buildAlloggiatiRecords("2026-12-10","2026-12-12",guestFixture,checkinLookups);
+  const values={...guestFixture.values};delete values["guest-1-documentType"];delete values["guest-1-documentNumber"];delete values["guest-1-issuePlace"];
+  const without=buildAlloggiatiRecords("2026-12-10","2026-12-12",{...guestFixture,values},checkinLookups);
+  assert.deepEqual(withDocuments.records,without.records);
+  assert.equal(withDocuments.rows[1].record.length,168);assert.equal(withDocuments.rows[1].record.slice(134)," ".repeat(34));
+  assert.match(withDocuments.rows[1].document,/SECOND-00001/);
+  assert.equal(withDocuments.rows[1].details.find(item=>item.label==="Numero documento").value,"SECOND-00001");
+  assert.equal(withDocuments.rows[1].details.find(item=>item.label==="Tipo documento").value,"Carta di identità");
+});
+
+test("downloads Ross1000 XML before and after Alloggiati send and for completed archives",async()=>{
+  const route=await source("app/api/gestione/ross1000/xml/[id]/route.ts");
+  const executable=stripTypeScriptTypes(route.replace(/^import .*;\r?\n/gm,"").replace("export async function GET","async function GET"));
+  let item={id:"booking",name:"Mario Rossi",status:"checked_in",archiveOutcome:null,arrivalDate:"2026-12-10"};let draft=guestFixture;let signedIn=true;
+  const get=new Function("headers","privateUserFromCookie","listAvailabilityRequests","getCheckinSubmission","buildRoss1000Xml","canExportRoss1000",executable+";return GET;")(async()=>new Headers({cookie:"test"}),async()=>signedIn?{email:"operator@example.test"}:null,async()=>[item],async()=>draft,buildRoss1000Xml,canExportRoss1000);
+  const request=new Request("https://example.test/api/gestione/ross1000/xml/booking",{headers:{Accept:"application/xml"}});
+  for(const [status,archiveOutcome] of [["checked_in",null],["police_registered",null],["archived","completed"]]){
+    item={...item,status,archiveOutcome};draft={...guestFixture,state:status==="checked_in"?"ready":"sent"};
+    const response=await get(request,{params:Promise.resolve({id:"booking"})});
+    assert.equal(response.status,200,status);assert.match(response.headers.get("Content-Type"),/application\/xml/);assert.match(response.headers.get("Content-Disposition"),/attachment; filename=.*\.xml/);
+    const xml=await response.text();assert.equal(validateRoss1000Xml(xml).valid,true);assert.match(xml,/<nome>Anna<\/nome>/);assert.doesNotMatch(xml,/SECOND-00001/);
+  }
+  for(const [status,archiveOutcome] of [["quote_requested",null],["accepted",null],["archived","cancelled"],["archived","unavailable"]]){item={...item,status,archiveOutcome};assert.equal((await get(request,{params:Promise.resolve({id:"booking"})})).status,404);}
+  item={...item,status:"checked_in",archiveOutcome:null};draft={...guestFixture,state:"draft"};assert.equal((await get(request,{params:Promise.resolve({id:"booking"})})).status,400);
+  signedIn=false;assert.equal((await get(request,{params:Promise.resolve({id:"booking"})})).status,401);
+  assert.equal((await get(new Request(request.url),{params:Promise.resolve({id:"booking"})})).status,303);
+  assert.equal(ross1000DownloadName('attachment; filename="ross1000-L12648-20261210.xml"',"booking"),"ross1000-L12648-20261210.xml");
+  assert.equal(ross1000DownloadName(null,"booking"),"ross1000-booking.xml");
+});
 
 const detailsValues=(overrides={})=>({firstName:"Anna",lastName:"Rossi",email:"anna@example.test",phone:"+39 333 1234567",arrivalDate:"2026-11-10",departureDate:"2026-11-12",guestCount:1,language:"it",message:"Inserimento diretto · Provenienza: Booking.com\n\nNota",...overrides});
 test("validates editable request details and optional international phones",()=>{
@@ -855,7 +913,7 @@ test("imports and applies the official Alloggiati reference tables", async () =>
   assert.match(form,/<option value="2">/);
   assert.match(form,/validateCurrentLookups/);
   assert.match(form,/companionDocuments/);
-  assert.match(form,/non richiede i dati del documento/);
+  assert.match(form,/document documentOptional/);
   assert.match(form,/type="file"/);
   assert.match(form,/accept="application\/pdf,image\/jpeg,image\/png"/);
   assert.match(form,/new FormData\(\)/);
@@ -916,7 +974,7 @@ test("tests, sends, archives and displays Alloggiati Web receipts with guarded r
   assert.match(form,/Invio riuscito: schedine acquisite/);
   assert.match(form,/Invio acquisito da Alloggiati Web/);
   assert.match(form,/scrollIntoView/);
-  assert.match(form,/<Link href=\{\x60\/area-riservata\/ross1000/);
+  assert.match(form,/<Ross1000DownloadButton requestId=\{requestId\}/);
   assert.match(form,/<Link href="\/area-riservata">Torna alle richieste<\/Link>/);
   assert.match(route,/privateUserFromCookie/);
   assert.match(route,/item\.status!=="checked_in"/);
@@ -985,7 +1043,7 @@ test("produces a locally validated Ross1000 arrival XML without enabling automat
   const [page,route,form,schema,migration]=await Promise.all([source("app/area-riservata/ross1000/[id]/page.tsx"),source("app/api/gestione/ross1000/xml/[id]/route.ts"),source("app/checkin/GuestCheckin.tsx"),source("db/schema.ts"),source("drizzle/0012_noisy_mattie_franklin.sql")]);
   assert.match(page,/Importa file gestionale/);
   assert.match(page,/Invio automatico · non attivo/);
-  assert.match(page,/\["checked_in","police_registered"\]\.includes\(item\.status\)/);
+  assert.match(page,/canExportRoss1000\(item\)/);
   assert.match(route,/application\/xml/);
   assert.match(route,/privateUserFromCookie/);
   assert.match(form,/residenceCountry/);
