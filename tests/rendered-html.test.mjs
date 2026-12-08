@@ -975,7 +975,7 @@ test("tests, sends, archives and displays Alloggiati Web receipts with guarded r
   assert.match(form,/Invio acquisito da Alloggiati Web/);
   assert.match(form,/scrollIntoView/);
   assert.match(form,/<Ross1000DownloadButton requestId=\{requestId\}/);
-  assert.match(form,/<Link href="\/area-riservata">Torna alle richieste<\/Link>/);
+  assert.match(form,/<a href="\/area-riservata">Torna alle richieste<\/a>/);
   assert.match(route,/privateUserFromCookie/);
   assert.match(route,/item\.status!=="checked_in"/);
   assert.match(records,/record\.length!==168/);
